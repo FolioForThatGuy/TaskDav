@@ -318,6 +318,33 @@ fun AccountSettingsScreen(
                 }
             }
 
+            if (!isLocal) {
+                HorizontalDivider(modifier = Modifier.padding(vertical = 8.dp))
+                val pollSeconds by app.pollIntervalSeconds.collectAsStateWithLifecycle()
+                Text(stringResource(R.string.syncing_refresh_title), style = MaterialTheme.typography.titleSmall)
+                Text(
+                    stringResource(R.string.syncing_refresh_body),
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.7f),
+                )
+                Column(modifier = Modifier.fillMaxWidth().selectableGroup()) {
+                    listOf(
+                        0 to R.string.syncing_refresh_off,
+                        15 to R.string.syncing_refresh_15s,
+                        30 to R.string.syncing_refresh_30s,
+                        60 to R.string.syncing_refresh_1m,
+                        300 to R.string.syncing_refresh_5m,
+                    ).forEach { (secs, label) ->
+                        SyncBackendRow(
+                            title = stringResource(label),
+                            subtitle = "",
+                            selected = pollSeconds == secs,
+                            onClick = { app.setPollIntervalSeconds(secs) },
+                        )
+                    }
+                }
+            }
+
             HorizontalDivider(modifier = Modifier.padding(vertical = 8.dp))
 
             Text(stringResource(R.string.syncing_phone_calendar), style = MaterialTheme.typography.titleSmall)
@@ -410,11 +437,13 @@ private fun SyncBackendRow(
         ) {
             Column(modifier = Modifier.weight(1f)) {
                 Text(title, style = MaterialTheme.typography.bodyLarge)
-                Text(
-                    subtitle,
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                )
+                if (subtitle.isNotBlank()) {
+                    Text(
+                        subtitle,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                }
             }
             RadioButton(
                 selected = selected,

@@ -70,6 +70,27 @@ class CalDavSyncWorker(
             )
         }
 
+        /**
+         * Foreground poll: same as enqueueNow but KEEP, so polls never pile up and
+         * never run alongside a pending/in-flight sync (shares UNIQUE_ONCE with enqueueNow,
+         * which APPENDs behind it, so edits still go out in order).
+         */
+        fun enqueuePoll(context: Context) {
+            val app = context.applicationContext
+            if (app is TaskDavApp && (!app.repository.isCalDavMode() || !app.repository.accountConfigured())) return
+            val constraints = Constraints.Builder()
+                .setRequiredNetworkType(NetworkType.CONNECTED)
+                .build()
+            val request = OneTimeWorkRequestBuilder<CalDavSyncWorker>()
+                .setConstraints(constraints)
+                .build()
+            WorkManager.getInstance(context).enqueueUniqueWork(
+                UNIQUE_ONCE,
+                ExistingWorkPolicy.KEEP,
+                request,
+            )
+        }
+
         fun cancelAll(context: Context) {
             val wm = WorkManager.getInstance(context)
             wm.cancelUniqueWork(UNIQUE_ONCE)

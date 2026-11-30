@@ -408,4 +408,11 @@
     <string name="widget_fallback_task">Attività</string>
     <string name="widget_fallback_note">Nota</string>
     <string name="widget_overdue_prefix">In ritardo · %1$s</string>
+    <string name="syncing_refresh_title">Aggiorna con l\'app aperta</string>
+    <string name="syncing_refresh_body">Ogni quanto controllare le modifiche sul server mentre l\'app è sullo schermo. Intervalli più brevi consumano più batteria e dati. La sincronizzazione in background non cambia.</string>
+    <string name="syncing_refresh_off">Disattivato</string>
+    <string name="syncing_refresh_15s">Ogni 15 secondi</string>
+    <string name="syncing_refresh_30s">Ogni 30 secondi</string>
+    <string name="syncing_refresh_1m">Ogni minuto</string>
+    <string name="syncing_refresh_5m">Ogni 5 minuti</string>
 </resources>

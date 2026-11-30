@@ -62,6 +62,14 @@ class AccountStore(context: Context) {
         prefs.edit().putBoolean(KEY_PHONE_CALENDAR_IMPORT, enabled).apply()
     }
 
+    /** Seconds between server checks while the app is on screen; 0 = off. */
+    fun pollIntervalSeconds(): Int =
+        prefs.getInt(KEY_POLL_INTERVAL, DEFAULT_POLL_SECONDS)
+
+    fun setPollIntervalSeconds(seconds: Int) {
+        prefs.edit().putInt(KEY_POLL_INTERVAL, seconds).apply()
+    }
+
     fun isConfigured(): Boolean {
         val url = prefs.getString(KEY_BASE_URL, null)
         val user = prefs.getString(KEY_USERNAME, null)
@@ -107,6 +115,8 @@ class AccountStore(context: Context) {
     }
 
     companion object {
+        const val DEFAULT_POLL_SECONDS = 30
+        private const val KEY_POLL_INTERVAL = "poll_interval_seconds"
         private const val KEY_BASE_URL = "base_url"
         private const val KEY_USERNAME = "username"
         private const val KEY_PASSWORD = "password"

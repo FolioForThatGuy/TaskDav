@@ -12,3 +12,4 @@ captures/
 kotlin-engine-store/
 .kotlin/
 screenshot*.png
+*.patch

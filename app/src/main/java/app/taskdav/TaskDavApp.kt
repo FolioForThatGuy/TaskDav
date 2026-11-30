@@ -87,6 +87,14 @@ class TaskDavApp : Application() {
     private val _phoneCalendarImport = MutableStateFlow(false)
     val phoneCalendarImport: StateFlow<Boolean> = _phoneCalendarImport.asStateFlow()
 
+    private val _pollIntervalSeconds = MutableStateFlow(AccountStore.DEFAULT_POLL_SECONDS)
+    val pollIntervalSeconds: StateFlow<Int> = _pollIntervalSeconds.asStateFlow()
+
+    fun setPollIntervalSeconds(seconds: Int) {
+        accountStore.setPollIntervalSeconds(seconds)
+        _pollIntervalSeconds.value = seconds
+    }
+
     fun notifySyncBackendChanged() {
         _syncBackend.value = accountStore.syncBackend()
     }
@@ -162,6 +170,7 @@ class TaskDavApp : Application() {
         _syncBackend.value = accountStore.syncBackend()
         _phoneCalendarMirror.value = accountStore.phoneCalendarMirrorEnabled()
         _phoneCalendarImport.value = accountStore.phoneCalendarImportEnabled()
+        _pollIntervalSeconds.value = accountStore.pollIntervalSeconds()
         appScope.launch { onboardingStore.migrateIfNeeded(database) }
         when (accountStore.syncBackend()) {
             SyncBackend.LOCAL -> {

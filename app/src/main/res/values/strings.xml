@@ -410,4 +410,11 @@
     <string name="widget_fallback_task">Task</string>
     <string name="widget_fallback_note">Note</string>
     <string name="widget_overdue_prefix">Overdue · %1$s</string>
+    <string name="syncing_refresh_title">Refresh while open</string>
+    <string name="syncing_refresh_body">How often to check the server for changes while this app is on screen. Shorter intervals use more battery and network. Background sync is unchanged.</string>
+    <string name="syncing_refresh_off">Off</string>
+    <string name="syncing_refresh_15s">Every 15 seconds</string>
+    <string name="syncing_refresh_30s">Every 30 seconds</string>
+    <string name="syncing_refresh_1m">Every minute</string>
+    <string name="syncing_refresh_5m">Every 5 minutes</string>
 </resources>
