@@ -10,7 +10,9 @@ import androidx.work.OneTimeWorkRequestBuilder
 import androidx.work.PeriodicWorkRequestBuilder
 import androidx.work.WorkManager
 import androidx.work.WorkerParameters
+import androidx.work.workDataOf
 import app.taskdav.TaskDavApp
+import app.taskdav.caldav.SyncMode
 import java.util.concurrent.TimeUnit
 
 class CalDavSyncWorker(
@@ -19,12 +21,14 @@ class CalDavSyncWorker(
 ) : CoroutineWorker(appContext, params) {
     override suspend fun doWork(): Result {
         val app = applicationContext as TaskDavApp
+        val isPoll = inputData.getBoolean(KEY_POLL, false)
         return try {
             if (!app.repository.isCalDavMode() || !app.repository.accountConfigured()) {
                 return Result.success()
             }
-            app.repository.syncNow()
-            app.notifyWidgetsChanged()
+            // INCREMENTAL: only collections whose server tag changed are pulled. syncNow refreshes
+            // widgets itself (polls only when something changed), so no second refresh here.
+            app.repository.syncNow(SyncMode.INCREMENTAL, quiet = isPoll)
             Result.success()
         } catch (e: Exception) {
             app.accountStore.setLastSync(
@@ -38,6 +42,7 @@ class CalDavSyncWorker(
     companion object {
         const val UNIQUE_PERIODIC = "taskdav_periodic_sync"
         const val UNIQUE_ONCE = "taskdav_once_sync"
+        private const val KEY_POLL = "poll"
 
         fun enqueuePeriodic(context: Context) {
             val constraints = Constraints.Builder()
@@ -66,6 +71,28 @@ class CalDavSyncWorker(
             WorkManager.getInstance(context).enqueueUniqueWork(
                 UNIQUE_ONCE,
                 ExistingWorkPolicy.APPEND_OR_REPLACE,
+                request,
+            )
+        }
+
+        /**
+         * Foreground poll: same as enqueueNow but KEEP, so polls never pile up and
+         * never run alongside a pending/in-flight sync (shares UNIQUE_ONCE with enqueueNow,
+         * which APPENDs behind it, so edits still go out in order).
+         */
+        fun enqueuePoll(context: Context) {
+            val app = context.applicationContext
+            if (app is TaskDavApp && (!app.repository.isCalDavMode() || !app.repository.accountConfigured())) return
+            val constraints = Constraints.Builder()
+                .setRequiredNetworkType(NetworkType.CONNECTED)
+                .build()
+            val request = OneTimeWorkRequestBuilder<CalDavSyncWorker>()
+                .setConstraints(constraints)
+                .setInputData(workDataOf(KEY_POLL to true))
+                .build()
+            WorkManager.getInstance(context).enqueueUniqueWork(
+                UNIQUE_ONCE,
+                ExistingWorkPolicy.KEEP,
                 request,
             )
         }

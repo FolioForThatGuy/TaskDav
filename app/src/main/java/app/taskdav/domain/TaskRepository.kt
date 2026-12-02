@@ -88,6 +88,8 @@ class TaskRepository(
 
     suspend fun setCollectionEnabled(id: Long, enabled: Boolean) {
         db.collections().setEnabled(id, enabled)
+        // Local rows for a toggled collection may be stale or gone: force a re-pull next sync.
+        syncEngine.clearPulledTag(id)
     }
 
     suspend fun saveAccount(credentials: AccountCredentials) {
@@ -162,22 +164,35 @@ class TaskRepository(
         return "Found ${result.collections.size} collections"
     }
 
-    suspend fun syncNow(mode: SyncMode = SyncMode.FULL): String {
+    /**
+     * @param mode FULL pulls everything (manual refresh); INCREMENTAL pulls only collections whose
+     *   server tag changed (background / periodic / foreground polling).
+     * @param quiet foreground polling: skip the widget refresh when the sync changed nothing.
+     */
+    suspend fun syncNow(mode: SyncMode = SyncMode.FULL, quiet: Boolean = false): String {
         val parts = mutableListOf<String>()
+        var changed = false
         if (isCalDavMode()) {
-            parts += syncEngine.syncAll(mode).message
+            val result = syncEngine.syncAll(mode)
+            // Dropped because another sync is running: don't stamp "last sync" or refresh widgets.
+            if (result.skipped) return result.message
+            parts += result.message
+            changed = result.changed
         }
-        if (accountStore.phoneCalendarImportEnabled()) {
+        // Phone-calendar import has its own periodic worker, so background (INCREMENTAL) syncs skip it.
+        if (mode != SyncMode.INCREMENTAL && accountStore.phoneCalendarImportEnabled()) {
             val count = importPhoneCalendarEvents()
             parts += "Phone calendar: $count events"
+            changed = true
         }
+        val taskDavApp = appContext.applicationContext as? app.taskdav.TaskDavApp
         if (parts.isEmpty()) {
-            (appContext.applicationContext as? app.taskdav.TaskDavApp)?.notifyWidgetsChanged()
+            if (!quiet) taskDavApp?.notifyWidgetsChanged()
             return "Local-only mode — nothing to sync."
         }
         val message = parts.joinToString(" · ")
         accountStore.setLastSync(System.currentTimeMillis(), message)
-        (appContext.applicationContext as? app.taskdav.TaskDavApp)?.notifyWidgetsChanged()
+        if (!quiet || changed) taskDavApp?.notifyWidgetsChanged()
         return message
     }
 
@@ -232,12 +247,10 @@ class TaskRepository(
         const val PHONE_COLLECTION_HREF = "local://phone-calendar/"
     }
 
-    suspend fun countPendingUploads(): Int {
-        val tasks = db.tasks().getDirty().count { !it.deleted }
-        val notes = db.notes().getDirty().count { !it.deleted }
-        val events = db.events().getDirty().count { !it.deleted }
-        return tasks + notes + events
-    }
+    suspend fun countPendingUploads(): Int =
+        db.tasks().countPendingUploads() +
+            db.notes().countPendingUploads() +
+            db.events().countPendingUploads()
 
     suspend fun createOrUpdateTask(state: TaskEditorState): Long {
         require(state.collectionId > 0) { "Pick a task list before saving" }
@@ -595,7 +608,8 @@ class TaskRepository(
             )
             if (existing == null) {
                 db.events().upsert(entity)
-            } else {
+            } else if (existing != entity.copy(id = existing.id)) {
+                // Skip unchanged phone events: every write invalidates Flows observing `events`.
                 db.events().update(entity.copy(id = existing.id))
             }
             upserted++

@@ -1,10 +1,15 @@
 package app.taskdav.caldav
 
+import android.util.Log
+import androidx.room.withTransaction
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import app.taskdav.data.AccountCredentials
 import app.taskdav.data.AccountStore
 import app.taskdav.data.CollectionEntity
 import app.taskdav.data.EventEntity
 import app.taskdav.data.NoteEntity
+import app.taskdav.data.SyncMetaEntity
 import app.taskdav.data.TaskDavDatabase
 import app.taskdav.data.TaskEntity
 import kotlinx.coroutines.Dispatchers
@@ -15,8 +20,14 @@ enum class SyncMode {
     /** Upload dirty items only — used after local create/edit so we don't re-pull the whole server. */
     PUSH_ONLY,
 
-    /** Push dirty items, then pull collections from Radicale (manual refresh / background sync). */
+    /** Push dirty items, then pull every collection unconditionally (manual refresh). */
     FULL,
+
+    /**
+     * Push dirty items, then pull only collections whose server tag (CTag, else sync-token) changed
+     * since their last fully successful pull. Used by periodic, background and foreground-poll syncs.
+     */
+    INCREMENTAL,
 }
 
 data class SyncResult(
@@ -24,6 +35,10 @@ data class SyncResult(
     val eventsPulled: Int = 0,
     val notesPulled: Int = 0,
     val message: String,
+    /** True when this sync pushed local edits or pulled at least one collection. */
+    val changed: Boolean = true,
+    /** True when a background sync was dropped because another sync was already running. */
+    val skipped: Boolean = false,
 )
 
 class SyncEngine(
@@ -35,63 +50,96 @@ class SyncEngine(
     suspend fun refreshCollections(): DiscoveryResult = withContext(Dispatchers.IO) {
         val creds = accountStore.load() ?: throw CalDavException("Account not configured")
         val result = discoverer.testAndDiscover(creds)
-        accountStore.save(creds.copy(calendarHome = result.calendarHome))
-
-        val existing = db.collections().getAll()
-        val existingByNorm = existing.associateBy { normalizeHref(it.href) }
-        val remoteNorms = result.collections.map { normalizeHref(it.href) }.toSet()
-
-        for (remote in result.collections) {
-            val norm = normalizeHref(remote.href)
-            val prev = existingByNorm[norm]
-            val entity = CollectionEntity(
-                id = prev?.id ?: 0,
-                href = MultistatusParser.ensureTrailingSlash(remote.href),
-                displayName = remote.displayName,
-                colorArgb = remote.colorArgb,
-                supportsVtodo = remote.supportsVtodo,
-                supportsVevent = remote.supportsVevent,
-                supportsVjournal = remote.supportsVjournal,
-                ctag = remote.ctag,
-                syncToken = remote.syncToken,
-                enabled = prev?.enabled ?: true,
-            )
-            if (prev == null) {
-                db.collections().upsert(entity)
-            } else {
-                db.collections().update(entity.copy(id = prev.id))
-            }
+        // Only touch encrypted prefs when the discovered home actually changed.
+        if (result.calendarHome != creds.calendarHome) {
+            accountStore.saveCalendarHome(result.calendarHome)
         }
-        // Drop local calendars that no longer exist on the server — but never destroy
-        // unpublished (dirty) rows; those must be pushed or kept until the user deletes them.
-        for (local in existing) {
-            if (local.href.startsWith("local://", ignoreCase = true)) continue
-            if (normalizeHref(local.href) in remoteNorms) continue
-            val dirtyTasks = db.tasks().getByCollection(local.id).any { it.dirty || it.deleted }
-            val dirtyEvents = db.events().getByCollection(local.id).any { it.dirty || it.deleted }
-            val dirtyNotes = db.notes().getByCollection(local.id).any { it.dirty || it.deleted }
-            if (dirtyTasks || dirtyEvents || dirtyNotes) {
-                // Keep the collection so pending uploads still have a target
-                continue
+
+        db.withTransaction {
+            val existing = db.collections().getAll()
+            val existingByNorm = existing.associateBy { normalizeHref(it.href) }
+            val remoteNorms = result.collections.map { normalizeHref(it.href) }.toSet()
+
+            for (remote in result.collections) {
+                val norm = normalizeHref(remote.href)
+                val prev = existingByNorm[norm]
+                val entity = CollectionEntity(
+                    id = prev?.id ?: 0,
+                    href = MultistatusParser.ensureTrailingSlash(remote.href),
+                    displayName = remote.displayName,
+                    colorArgb = remote.colorArgb,
+                    supportsVtodo = remote.supportsVtodo,
+                    supportsVevent = remote.supportsVevent,
+                    supportsVjournal = remote.supportsVjournal,
+                    ctag = remote.ctag,
+                    syncToken = remote.syncToken,
+                    enabled = prev?.enabled ?: true,
+                )
+                if (prev == null) {
+                    db.collections().upsert(entity)
+                } else if (entity != prev) {
+                    // Skip no-op rewrites: every write invalidates Flows observing `collections`.
+                    db.collections().update(entity)
+                }
             }
-            db.tasks().deleteAllForCollection(local.id)
-            db.events().deleteAllForCollection(local.id)
-            db.notes().deleteAllForCollection(local.id)
-            db.collections().deleteById(local.id)
+            // Drop local calendars that no longer exist on the server — but never destroy
+            // unpublished (dirty) rows; those must be pushed or kept until the user deletes them.
+            for (local in existing) {
+                if (local.href.startsWith("local://", ignoreCase = true)) continue
+                if (normalizeHref(local.href) in remoteNorms) continue
+                val dirtyTasks = db.tasks().getByCollection(local.id).any { it.dirty || it.deleted }
+                val dirtyEvents = db.events().getByCollection(local.id).any { it.dirty || it.deleted }
+                val dirtyNotes = db.notes().getByCollection(local.id).any { it.dirty || it.deleted }
+                if (dirtyTasks || dirtyEvents || dirtyNotes) {
+                    // Keep the collection so pending uploads still have a target
+                    continue
+                }
+                db.tasks().deleteAllForCollection(local.id)
+                db.events().deleteAllForCollection(local.id)
+                db.notes().deleteAllForCollection(local.id)
+                db.collections().deleteById(local.id)
+            }
         }
         result
     }
 
-    suspend fun syncAll(mode: SyncMode = SyncMode.FULL): SyncResult = withContext(Dispatchers.IO) {
+    private val syncLock = Mutex()
+
+    /**
+     * One sync at a time. Periodic, poll, manual and edit-triggered syncs used to run concurrently,
+     * multiplying requests against the server. Background (INCREMENTAL) runs never queue behind
+     * another sync — they are dropped, the running one already covers them. PUSH_ONLY and FULL
+     * wait their turn so a user's edit is neither lost nor uploaded twice.
+     */
+    suspend fun syncAll(mode: SyncMode = SyncMode.FULL): SyncResult {
+        if (mode == SyncMode.INCREMENTAL) {
+            if (!syncLock.tryLock()) {
+                Log.d(TAG, "INCREMENTAL skipped: another sync is running")
+                return SyncResult(message = "Sync already running", changed = false, skipped = true)
+            }
+            try {
+                return runSync(mode)
+            } finally {
+                syncLock.unlock()
+            }
+        }
+        return syncLock.withLock { runSync(mode) }
+    }
+
+    private suspend fun runSync(mode: SyncMode): SyncResult = withContext(Dispatchers.IO) {
         val creds = accountStore.load()
-            ?: return@withContext SyncResult(message = "Account not configured")
-        try {
+            ?: return@withContext SyncResult(message = "Account not configured", changed = false)
+        val started = System.currentTimeMillis()
+        Log.i(TAG, "sync start mode=$mode")
+        val result = try {
             syncAllInternal(creds, mode)
         } catch (e: Exception) {
             val msg = "Offline or sync deferred: ${e.message ?: e.javaClass.simpleName}. Local changes kept."
             accountStore.setLastSync(System.currentTimeMillis(), msg)
-            SyncResult(message = msg)
+            SyncResult(message = msg, changed = false)
         }
+        Log.i(TAG, "sync done mode=$mode in ${System.currentTimeMillis() - started}ms: ${result.message}")
+        result
     }
 
     private suspend fun syncAllInternal(
@@ -104,6 +152,10 @@ class SyncEngine(
         val pushedEventUids = mutableSetOf<String>()
         val pushedNoteUids = mutableSetOf<String>()
 
+        // Local edits / tombstones going in means this sync changes server and local state.
+        val hadLocalChanges =
+            db.tasks().countDirty() + db.notes().countDirty() + db.events().countDirty() > 0
+
         // Push first so unpublished local edits cannot be wiped by collection rediscovery
         val pushErrors = mutableListOf<String>()
         pushErrors += pushDirtyTasks(client, pushedTaskUids)
@@ -113,58 +165,102 @@ class SyncEngine(
         var tasksPulled = 0
         var eventsPulled = 0
         var notesPulled = 0
+        var collectionsPulled = 0
+        var collectionsUnchanged = 0
 
-        if (mode == SyncMode.FULL) {
+        if (mode != SyncMode.PUSH_ONLY) {
+            // FULL pulls everything (manual refresh = escape hatch). INCREMENTAL pulls only
+            // collections whose server tag differs from the tag recorded at their last good pull.
+            val now = System.currentTimeMillis()
+            val lastFullPull = db.syncMeta().get(KEY_LAST_FULL_PULL)?.toLongOrNull() ?: 0L
+            // Safety net: even if a server's tags are unreliable, everything is re-pulled daily.
+            val force = mode == SyncMode.FULL || now - lastFullPull > FULL_PULL_MAX_AGE_MS
             try {
                 refreshCollections()
             } catch (e: Exception) {
                 pushErrors += "Collection refresh: ${e.message ?: e.javaClass.simpleName}"
             }
 
-            for (collection in db.collections().getEnabledTodoCollections()) {
+            val serverTags = HashMap<Long, String?>()
+            val due = HashSet<Long>()
+            for (collection in db.collections().getEnabled()) {
                 if (collection.isLocalOnly()) continue
+                val tag = serverTag(collection)
+                serverTags[collection.id] = tag
+                // No tag from the server (or nothing recorded yet) → always pull.
+                if (force || tag == null || tag != pulledTag(collection.id)) {
+                    due += collection.id
+                } else {
+                    collectionsUnchanged++
+                }
+            }
+            val failed = HashSet<Long>()
+
+            for (collection in db.collections().getEnabledTodoCollections()) {
+                if (collection.id !in due) continue
                 try {
                     tasksPulled += pullTodos(client, collection, pushedTaskUids)
                 } catch (e: Exception) {
+                    failed += collection.id
                     pushErrors += "Pull tasks ${collection.displayName}: ${e.message ?: e.javaClass.simpleName}"
                 }
             }
             for (collection in db.collections().getEnabled()) {
+                if (collection.id !in due) continue
                 // Task lists often host linked VEVENTs too (Radicale); don't require supportsVevent
-                if (collection.isLocalOnly()) continue
                 if (!collection.supportsVevent && !collection.supportsVtodo) continue
                 try {
                     eventsPulled += pullEvents(client, collection, pushedEventUids)
                 } catch (e: Exception) {
+                    failed += collection.id
                     pushErrors += "Pull events ${collection.displayName}: ${e.message ?: e.javaClass.simpleName}"
                 }
             }
             for (collection in db.collections().getEnabledJournalCollections()) {
-                if (collection.isLocalOnly()) continue
+                if (collection.id !in due) continue
                 try {
                     notesPulled += pullNotes(client, collection, pushedNoteUids)
                 } catch (e: Exception) {
+                    failed += collection.id
                     pushErrors += "Pull notes ${collection.displayName}: ${e.message ?: e.javaClass.simpleName}"
                 }
             }
 
-            try {
-                eventsPulled += refreshLinkedEvents(client)
-            } catch (e: Exception) {
-                pushErrors += "Refresh linked events: ${e.message ?: e.javaClass.simpleName}"
+            // Record the tag only for collections whose every pull pass succeeded; a failed
+            // collection keeps its old tag so the next sync retries it.
+            for (id in due) {
+                if (id in failed) continue
+                serverTags[id]?.let { setPulledTag(id, it) }
+            }
+            collectionsPulled = due.size
+            if (force) {
+                // Stamp even if a collection failed: failed collections keep their old tag and are
+                // retried individually, so one bad collection must not force full pulls every poll.
+                db.syncMeta().put(SyncMetaEntity(KEY_LAST_FULL_PULL, now.toString()))
+            }
+
+            // Linked events live in the collections we just pulled; nothing to refresh if none changed.
+            if (force || due.isNotEmpty()) {
+                try {
+                    eventsPulled += refreshLinkedEvents(client)
+                } catch (e: Exception) {
+                    pushErrors += "Refresh linked events: ${e.message ?: e.javaClass.simpleName}"
+                }
             }
         }
 
-        val stillDirtyTasks = db.tasks().getDirty().count { !it.deleted }
-        val stillDirtyNotes = db.notes().getDirty().count { !it.deleted }
-        val stillDirtyEvents = db.events().getDirty().count { !it.deleted }
-        val pending = stillDirtyTasks + stillDirtyNotes + stillDirtyEvents
+        val pending = db.tasks().countPendingUploads() +
+            db.notes().countPendingUploads() +
+            db.events().countPendingUploads()
 
         val parts = mutableListOf(
             "Pushed ${pushedTaskUids.size} tasks / ${pushedEventUids.size} events / ${pushedNoteUids.size} notes",
         )
-        if (mode == SyncMode.FULL) {
+        if (mode != SyncMode.PUSH_ONLY) {
             parts += "pulled $tasksPulled / $eventsPulled / $notesPulled"
+            if (mode == SyncMode.INCREMENTAL && collectionsUnchanged > 0) {
+                parts += "$collectionsUnchanged collections unchanged"
+            }
         }
         if (pending > 0) parts += "$pending still waiting to upload"
         var msg = parts.joinToString("; ")
@@ -177,7 +273,35 @@ class SyncEngine(
             eventsPulled = eventsPulled,
             notesPulled = notesPulled,
             message = msg,
+            changed = hadLocalChanges || collectionsPulled > 0,
         )
+    }
+
+    private companion object {
+        const val TAG = "TaskDavSync"
+        const val KEY_LAST_FULL_PULL = "last_full_pull"
+        const val FULL_PULL_MAX_AGE_MS = 24L * 60 * 60 * 1000
+    }
+
+    /** CTag if the server provides one, else the sync-token; null when neither is available. */
+    private fun serverTag(collection: CollectionEntity): String? =
+        collection.ctag?.takeIf { it.isNotBlank() }?.let { "c:$it" }
+            ?: collection.syncToken?.takeIf { it.isNotBlank() }?.let { "s:$it" }
+
+    // Stored in sync_meta (no schema change: the DB uses destructive migration, so a new column
+    // would wipe local-only data on upgrade).
+    private fun pulledTagKey(collectionId: Long) = "pulled_tag:$collectionId"
+
+    private suspend fun pulledTag(collectionId: Long): String? =
+        db.syncMeta().get(pulledTagKey(collectionId))?.takeIf { it.isNotBlank() }
+
+    private suspend fun setPulledTag(collectionId: Long, tag: String) {
+        db.syncMeta().put(SyncMetaEntity(pulledTagKey(collectionId), tag))
+    }
+
+    /** Forget what we pulled so the next sync re-pulls this collection (e.g. when it is re-enabled). */
+    suspend fun clearPulledTag(collectionId: Long) {
+        db.syncMeta().put(SyncMetaEntity(pulledTagKey(collectionId), ""))
     }
 
     /**
@@ -203,11 +327,33 @@ class SyncEngine(
         collection: CollectionEntity,
         skipUids: Set<String>,
     ): Int {
-        client.report(collection.href, CalDavXml.calendarQuery("VTODO")).use { response ->
+        // Network first, outside the DB transaction.
+        val objects = client.report(collection.href, CalDavXml.calendarQuery("VTODO")).use { response ->
             val xml = response.requireSuccess("REPORT VTODO ${collection.displayName}")
-            val objects = MultistatusParser.parseCalendarObjects(xml, collection.href)
-            val keepUids = mutableListOf<String>()
+            MultistatusParser.parseCalendarObjects(xml, collection.href)
+        }
+        db.withTransaction {
+            val existingInCol = db.tasks().getByCollection(collection.id)
+            val byHref = existingInCol
+                .mapNotNull { row -> row.href?.takeIf { it.isNotBlank() }?.let { normalizeHref(it) to row } }
+                .toMap()
+            val byUid = existingInCol.associateByTo(HashMap<String, TaskEntity>(existingInCol.size)) { it.uid }
+            val keepUids = HashSet<String>(objects.size)
+
             for (obj in objects) {
+                // Fast path: same href + etag as a clean local row → no parse, no write.
+                val hasEmbeddedEvent = obj.ics.contains("BEGIN:VEVENT", ignoreCase = true)
+                val matchByHref = byHref[normalizeHref(obj.href)]
+                if (matchByHref != null &&
+                    !obj.etag.isNullOrBlank() &&
+                    matchByHref.etag == obj.etag &&
+                    !matchByHref.dirty &&
+                    matchByHref.uid !in skipUids &&
+                    !hasEmbeddedEvent
+                ) {
+                    keepUids += matchByHref.uid
+                    continue
+                }
                 val parsedList = try {
                     IcalMapper.parseTodos(obj.ics)
                 } catch (e: Exception) {
@@ -216,20 +362,22 @@ class SyncEngine(
                 }
                 for (parsed in parsedList) {
                     keepUids += parsed.uid
-                    val existing = db.tasks().getByUid(parsed.uid)
+                    val existing = byUid[parsed.uid] ?: db.tasks().getByUid(parsed.uid)
                     if (existing?.dirty == true &&
                         !serverWinsOverLocal(existing.updatedAt, parsed.lastModifiedMillis)
                     ) {
                         // Local edit is newer (or server time unknown) — keep dirty for push
-                        db.tasks().update(existing.copy(href = obj.href, etag = obj.etag ?: existing.etag))
+                        val updated = existing.copy(href = obj.href, etag = obj.etag ?: existing.etag)
+                        db.tasks().update(updated)
+                        byUid[parsed.uid] = updated
                         continue
                     }
                     // Keep local fields from a push in this same sync (avoid stale REPORT overwrite)
                     if (parsed.uid in skipUids) {
                         if (existing != null) {
-                            db.tasks().update(
-                                existing.copy(href = obj.href, etag = obj.etag),
-                            )
+                            val updated = existing.copy(href = obj.href, etag = obj.etag)
+                            db.tasks().update(updated)
+                            byUid[parsed.uid] = updated
                         }
                         continue
                     }
@@ -267,10 +415,19 @@ class SyncEngine(
                             ?: existing?.updatedAt
                             ?: System.currentTimeMillis(),
                     )
-                    if (existing == null) db.tasks().upsert(entity) else db.tasks().update(entity.copy(id = existing.id))
+                    if (existing == null) {
+                        val newId = db.tasks().upsert(entity)
+                        byUid[parsed.uid] = entity.copy(id = newId)
+                    } else {
+                        val updated = entity.copy(id = existing.id)
+                        db.tasks().update(updated)
+                        byUid[parsed.uid] = updated
+                    }
                 }
                 // Some clients store the linked VEVENT in the same resource as the VTODO
-                upsertEmbeddedEvents(obj.ics, obj.href, obj.etag, collection.id)
+                if (hasEmbeddedEvent) {
+                    upsertEmbeddedEvents(obj.ics, obj.href, obj.etag, collection.id)
+                }
             }
             val current = db.tasks().getByCollection(collection.id)
             for (task in current) {
@@ -278,8 +435,8 @@ class SyncEngine(
                     db.tasks().deleteById(task.id)
                 }
             }
-            return objects.size
         }
+        return objects.size
     }
 
     private suspend fun pullEvents(
@@ -287,11 +444,29 @@ class SyncEngine(
         collection: CollectionEntity,
         skipUids: Set<String>,
     ): Int {
-        client.report(collection.href, CalDavXml.calendarQuery("VEVENT")).use { response ->
+        val objects = client.report(collection.href, CalDavXml.calendarQuery("VEVENT")).use { response ->
             val xml = response.requireSuccess("REPORT VEVENT ${collection.displayName}")
-            val objects = MultistatusParser.parseCalendarObjects(xml, collection.href)
-            val keepUids = mutableListOf<String>()
+            MultistatusParser.parseCalendarObjects(xml, collection.href)
+        }
+        db.withTransaction {
+            val existingInCol = db.events().getByCollection(collection.id)
+            val byHref = existingInCol
+                .mapNotNull { row -> row.href?.takeIf { it.isNotBlank() }?.let { normalizeHref(it) to row } }
+                .toMap()
+            val byUid = existingInCol.associateByTo(HashMap<String, EventEntity>(existingInCol.size)) { it.uid }
+            val keepUids = HashSet<String>(objects.size)
+
             for (obj in objects) {
+                val matchByHref = byHref[normalizeHref(obj.href)]
+                if (matchByHref != null &&
+                    !obj.etag.isNullOrBlank() &&
+                    matchByHref.etag == obj.etag &&
+                    !matchByHref.dirty &&
+                    matchByHref.uid !in skipUids
+                ) {
+                    keepUids += matchByHref.uid
+                    continue
+                }
                 val parsedList = try {
                     IcalMapper.parseEvents(obj.ics)
                 } catch (_: Exception) {
@@ -300,16 +475,20 @@ class SyncEngine(
                 }
                 for (parsed in parsedList) {
                     keepUids += parsed.uid
-                    val existing = db.events().getByUid(parsed.uid)
+                    val existing = byUid[parsed.uid] ?: db.events().getByUid(parsed.uid)
                     if (existing?.dirty == true &&
                         !serverWinsOverLocal(existing.updatedAt, parsed.lastModifiedMillis)
                     ) {
-                        db.events().update(existing.copy(href = obj.href, etag = obj.etag ?: existing.etag))
+                        val updated = existing.copy(href = obj.href, etag = obj.etag ?: existing.etag)
+                        db.events().update(updated)
+                        byUid[parsed.uid] = updated
                         continue
                     }
                     if (parsed.uid in skipUids) {
                         if (existing != null) {
-                            db.events().update(existing.copy(href = obj.href, etag = obj.etag))
+                            val updated = existing.copy(href = obj.href, etag = obj.etag)
+                            db.events().update(updated)
+                            byUid[parsed.uid] = updated
                         }
                         continue
                     }
@@ -341,7 +520,14 @@ class SyncEngine(
                             ?: existing?.updatedAt
                             ?: System.currentTimeMillis(),
                     )
-                    if (existing == null) db.events().upsert(entity) else db.events().update(entity.copy(id = existing.id))
+                    if (existing == null) {
+                        val newId = db.events().upsert(entity)
+                        byUid[parsed.uid] = entity.copy(id = newId)
+                    } else {
+                        val updated = entity.copy(id = existing.id)
+                        db.events().update(updated)
+                        byUid[parsed.uid] = updated
+                    }
                 }
             }
             // Only prune when this collection advertises VEVENT and the query returned data.
@@ -358,8 +544,8 @@ class SyncEngine(
                     }
                 }
             }
-            return objects.size
         }
+        return objects.size
     }
 
     /**
@@ -368,16 +554,13 @@ class SyncEngine(
      * Skips events with unsynced local edits (dirty).
      */
     private suspend fun refreshLinkedEvents(client: okhttp3.OkHttpClient): Int {
-        val linkedUids = db.tasks().getActive()
-            .mapNotNull { IcalMapper.normalizeUid(it.linkedEventUid) }
-            .toSet()
-        if (linkedUids.isEmpty()) return 0
-
         val tasksByLink = db.tasks().getActive()
             .mapNotNull { task ->
                 IcalMapper.normalizeUid(task.linkedEventUid)?.let { it to task }
             }
             .groupBy({ it.first }, { it.second })
+        if (tasksByLink.isEmpty()) return 0
+        val linkedUids = tasksByLink.keys
 
         var refreshed = 0
         for (uid in linkedUids) {
@@ -643,11 +826,29 @@ class SyncEngine(
         collection: CollectionEntity,
         skipUids: Set<String>,
     ): Int {
-        client.report(collection.href, CalDavXml.calendarQuery("VJOURNAL")).use { response ->
+        val objects = client.report(collection.href, CalDavXml.calendarQuery("VJOURNAL")).use { response ->
             val xml = response.requireSuccess("REPORT VJOURNAL ${collection.displayName}")
-            val objects = MultistatusParser.parseCalendarObjects(xml, collection.href)
-            val keepUids = mutableListOf<String>()
+            MultistatusParser.parseCalendarObjects(xml, collection.href)
+        }
+        db.withTransaction {
+            val existingInCol = db.notes().getByCollection(collection.id)
+            val byHref = existingInCol
+                .mapNotNull { row -> row.href?.takeIf { it.isNotBlank() }?.let { normalizeHref(it) to row } }
+                .toMap()
+            val byUid = existingInCol.associateByTo(HashMap<String, NoteEntity>(existingInCol.size)) { it.uid }
+            val keepUids = HashSet<String>(objects.size)
+
             for (obj in objects) {
+                val matchByHref = byHref[normalizeHref(obj.href)]
+                if (matchByHref != null &&
+                    !obj.etag.isNullOrBlank() &&
+                    matchByHref.etag == obj.etag &&
+                    !matchByHref.dirty &&
+                    matchByHref.uid !in skipUids
+                ) {
+                    keepUids += matchByHref.uid
+                    continue
+                }
                 val parsedList = try {
                     IcalMapper.parseNotes(obj.ics)
                 } catch (_: Exception) {
@@ -656,16 +857,20 @@ class SyncEngine(
                 }
                 for (parsed in parsedList) {
                     keepUids += parsed.uid
-                    val existing = db.notes().getByUid(parsed.uid)
+                    val existing = byUid[parsed.uid] ?: db.notes().getByUid(parsed.uid)
                     if (existing?.dirty == true &&
                         !serverWinsOverLocal(existing.updatedAt, parsed.lastModifiedMillis)
                     ) {
-                        db.notes().update(existing.copy(href = obj.href, etag = obj.etag ?: existing.etag))
+                        val updated = existing.copy(href = obj.href, etag = obj.etag ?: existing.etag)
+                        db.notes().update(updated)
+                        byUid[parsed.uid] = updated
                         continue
                     }
                     if (parsed.uid in skipUids) {
                         if (existing != null) {
-                            db.notes().update(existing.copy(href = obj.href, etag = obj.etag))
+                            val updated = existing.copy(href = obj.href, etag = obj.etag)
+                            db.notes().update(updated)
+                            byUid[parsed.uid] = updated
                         }
                         continue
                     }
@@ -693,7 +898,14 @@ class SyncEngine(
                             ?: existing?.updatedAt
                             ?: System.currentTimeMillis(),
                     )
-                    if (existing == null) db.notes().upsert(entity) else db.notes().update(entity.copy(id = existing.id))
+                    if (existing == null) {
+                        val newId = db.notes().upsert(entity)
+                        byUid[parsed.uid] = entity.copy(id = newId)
+                    } else {
+                        val updated = entity.copy(id = existing.id)
+                        db.notes().update(updated)
+                        byUid[parsed.uid] = updated
+                    }
                 }
             }
             val current = db.notes().getByCollection(collection.id)
@@ -702,8 +914,8 @@ class SyncEngine(
                     db.notes().deleteById(note.id)
                 }
             }
-            return objects.size
         }
+        return objects.size
     }
 
     private suspend fun pushDirtyTasks(

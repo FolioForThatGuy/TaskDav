@@ -12,3 +12,11 @@ captures/
 kotlin-engine-store/
 .kotlin/
 screenshot*.png
+Folio
+Folio.pub
+github_folio
+github_folio.pub
+taskdav-incremental-sync-on-top-of-01.patch
+.gitignore
+01-sync-polling-frequency.patch
+taskdav-polling-plus-incremental-sync.patch

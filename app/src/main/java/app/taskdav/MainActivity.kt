@@ -108,6 +108,11 @@ import app.taskdav.ui.tasks.TasksScreen
 import app.taskdav.ui.tasks.TasksViewModel
 import app.taskdav.ui.theme.TaskDavRadii
 import app.taskdav.ui.theme.TaskDavTheme
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.lifecycleScope
+import androidx.lifecycle.repeatOnLifecycle
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.launch
 
 class MainActivity : AppCompatActivity() {
@@ -117,6 +122,29 @@ class MainActivity : AppCompatActivity() {
         val app = application as TaskDavApp
         val fromCalendarIntent = app.consumeCalendarIntent(intent)
         val widgetNav = app.parseWidgetIntent(intent)
+        // Kiosk mode: while the app is on screen, check the server every N seconds
+        // (N is a setting; 0 = off). WorkManager's 15-minute floor only applies to
+        // background periodic work, not to a loop running while the app is visible.
+        lifecycleScope.launch {
+            repeatOnLifecycle(Lifecycle.State.STARTED) {
+                app.pollIntervalSeconds.collectLatest { seconds ->
+                    if (seconds > 0) {
+                        val intervalMs = seconds * 1000L
+                        while (true) {
+                            // Returning to the app, rotating, or changing language restarts this
+                            // loop; only poll when the last sync (of any kind) is older than the interval.
+                            val sinceLast = System.currentTimeMillis() - app.accountStore.lastSyncAt()
+                            if (sinceLast >= intervalMs) {
+                                CalDavSyncWorker.enqueuePoll(app)
+                                delay(intervalMs)
+                            } else {
+                                delay((intervalMs - sinceLast).coerceIn(1L, intervalMs))
+                            }
+                        }
+                    }
+                }
+            }
+        }
         setContent {
             var language by remember { mutableStateOf(LocaleHelper.current(app)) }
             ProvideAppLocale(language = language) {

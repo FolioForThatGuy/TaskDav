@@ -7,10 +7,31 @@ import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
 import okhttp3.Response
+import android.util.Log
 import java.util.concurrent.TimeUnit
 
 class CalDavHttpFactory {
+    private data class Key(val baseUrl: String, val username: String, val password: String)
+
+    @Volatile
+    private var cached: Pair<Key, OkHttpClient>? = null
+
+    /**
+     * Returns one shared client per account. A fresh client has no auth state, so every request
+     * sequence started with an anonymous attempt (401 → retry, and Radicale delays failed auth by
+     * ~1s), and it also opened a brand-new connection pool each time. Reusing the client keeps
+     * the learned credentials and the keep-alive connection across syncs.
+     */
     fun create(credentials: AccountCredentials): OkHttpClient {
+        val key = Key(credentials.baseUrl, credentials.username, credentials.password)
+        cached?.let { if (it.first == key) return it.second }
+        return synchronized(this) {
+            cached?.takeIf { it.first == key }?.second
+                ?: build(credentials).also { cached = key to it }
+        }
+    }
+
+    private fun build(credentials: AccountCredentials): OkHttpClient {
         val auth = BasicDigestAuthHandler(
             /* domain = */ null,
             credentials.username,
@@ -24,6 +45,18 @@ class CalDavHttpFactory {
             .writeTimeout(60, TimeUnit.SECONDS)
             .authenticator(auth)
             .addNetworkInterceptor(auth)
+            // One log line per request actually sent on the wire (a 401 and its retry show separately).
+            .addNetworkInterceptor { chain ->
+                val request = chain.request()
+                val started = System.nanoTime()
+                val response = chain.proceed(request)
+                Log.d(
+                    "TaskDavHttp",
+                    "${request.method} ${request.url.encodedPath} -> ${response.code} " +
+                        "(${(System.nanoTime() - started) / 1_000_000}ms)",
+                )
+                response
+            }
             .build()
     }
 }

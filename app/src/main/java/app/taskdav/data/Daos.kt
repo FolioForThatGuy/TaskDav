@@ -84,6 +84,14 @@ interface TaskDao {
     @Query("SELECT * FROM tasks WHERE dirty = 1 OR deleted = 1")
     suspend fun getDirty(): List<TaskEntity>
 
+    /** Rows waiting to be uploaded (edited, not tombstoned). */
+    @Query("SELECT COUNT(*) FROM tasks WHERE dirty = 1 AND deleted = 0")
+    suspend fun countPendingUploads(): Int
+
+    /** Rows with any unsynced local state: edits and tombstones. */
+    @Query("SELECT COUNT(*) FROM tasks WHERE dirty = 1 OR deleted = 1")
+    suspend fun countDirty(): Int
+
     @Query("SELECT * FROM tasks WHERE collectionId = :collectionId AND deleted = 0")
     suspend fun getByCollection(collectionId: Long): List<TaskEntity>
 
@@ -136,6 +144,14 @@ interface EventDao {
 
     @Query("SELECT * FROM events WHERE dirty = 1 OR deleted = 1")
     suspend fun getDirty(): List<EventEntity>
+
+    /** Rows waiting to be uploaded (edited, not tombstoned). */
+    @Query("SELECT COUNT(*) FROM events WHERE dirty = 1 AND deleted = 0")
+    suspend fun countPendingUploads(): Int
+
+    /** Rows with any unsynced local state: edits and tombstones. */
+    @Query("SELECT COUNT(*) FROM events WHERE dirty = 1 OR deleted = 1")
+    suspend fun countDirty(): Int
 
     @Query("SELECT * FROM events WHERE collectionId = :collectionId AND deleted = 0")
     suspend fun getByCollection(collectionId: Long): List<EventEntity>
@@ -195,6 +211,14 @@ interface NoteDao {
 
     @Query("SELECT * FROM notes WHERE dirty = 1 OR deleted = 1")
     suspend fun getDirty(): List<NoteEntity>
+
+    /** Rows waiting to be uploaded (edited, not tombstoned). */
+    @Query("SELECT COUNT(*) FROM notes WHERE dirty = 1 AND deleted = 0")
+    suspend fun countPendingUploads(): Int
+
+    /** Rows with any unsynced local state: edits and tombstones. */
+    @Query("SELECT COUNT(*) FROM notes WHERE dirty = 1 OR deleted = 1")
+    suspend fun countDirty(): Int
 
     @Query("SELECT * FROM notes WHERE collectionId = :collectionId AND deleted = 0")
     suspend fun getByCollection(collectionId: Long): List<NoteEntity>
