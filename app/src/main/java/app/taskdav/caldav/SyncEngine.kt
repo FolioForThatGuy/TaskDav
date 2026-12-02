@@ -8,6 +8,8 @@ import app.taskdav.data.NoteEntity
 import app.taskdav.data.TaskDavDatabase
 import app.taskdav.data.TaskEntity
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import java.net.URI
 
@@ -32,6 +34,8 @@ class SyncEngine(
     private val httpFactory: CalDavHttpFactory = CalDavHttpFactory(),
     private val discoverer: CollectionDiscoverer = CollectionDiscoverer(httpFactory),
 ) {
+    private val syncLock = Mutex()
+
     suspend fun refreshCollections(): DiscoveryResult = withContext(Dispatchers.IO) {
         val creds = accountStore.load() ?: throw CalDavException("Account not configured")
         val result = discoverer.testAndDiscover(creds)
@@ -82,15 +86,18 @@ class SyncEngine(
         result
     }
 
+    /** One sync at a time: periodic, poll, manual and edit-triggered syncs queue up instead of overlapping. */
     suspend fun syncAll(mode: SyncMode = SyncMode.FULL): SyncResult = withContext(Dispatchers.IO) {
-        val creds = accountStore.load()
-            ?: return@withContext SyncResult(message = "Account not configured")
-        try {
-            syncAllInternal(creds, mode)
-        } catch (e: Exception) {
-            val msg = "Offline or sync deferred: ${e.message ?: e.javaClass.simpleName}. Local changes kept."
-            accountStore.setLastSync(System.currentTimeMillis(), msg)
-            SyncResult(message = msg)
+        syncLock.withLock {
+            val creds = accountStore.load()
+                ?: return@withContext SyncResult(message = "Account not configured")
+            try {
+                syncAllInternal(creds, mode)
+            } catch (e: Exception) {
+                val msg = "Offline or sync deferred: ${e.message ?: e.javaClass.simpleName}. Local changes kept."
+                accountStore.setLastSync(System.currentTimeMillis(), msg)
+                SyncResult(message = msg)
+            }
         }
     }
 

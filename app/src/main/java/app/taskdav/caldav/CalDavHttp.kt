@@ -10,7 +10,26 @@ import okhttp3.Response
 import java.util.concurrent.TimeUnit
 
 class CalDavHttpFactory {
+    private data class ClientKey(
+        val baseUrl: String,
+        val username: String,
+        val password: String,
+    )
+
+    @Volatile
+    private var cached: Pair<ClientKey, OkHttpClient>? = null
+
+    /** One shared client per account, so auth state and keep-alive connections carry over between syncs. */
     fun create(credentials: AccountCredentials): OkHttpClient {
+        val key = ClientKey(credentials.baseUrl, credentials.username, credentials.password)
+        cached?.let { if (it.first == key) return it.second }
+        return synchronized(this) {
+            cached?.takeIf { it.first == key }?.second
+                ?: build(credentials).also { cached = key to it }
+        }
+    }
+
+    private fun build(credentials: AccountCredentials): OkHttpClient {
         val auth = BasicDigestAuthHandler(
             /* domain = */ null,
             credentials.username,
