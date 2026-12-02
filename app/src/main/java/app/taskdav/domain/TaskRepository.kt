@@ -88,6 +88,8 @@ class TaskRepository(
 
     suspend fun setCollectionEnabled(id: Long, enabled: Boolean) {
         db.collections().setEnabled(id, enabled)
+        // Its local rows may be stale or gone after a toggle so force a pull on the next sync
+        syncEngine.clearPulledTag(id)
     }
 
     suspend fun saveAccount(credentials: AccountCredentials) {
@@ -165,7 +167,9 @@ class TaskRepository(
     suspend fun syncNow(mode: SyncMode = SyncMode.FULL): String {
         val parts = mutableListOf<String>()
         if (isCalDavMode()) {
-            parts += syncEngine.syncAll(mode).message
+            val result = syncEngine.syncAll(mode)
+            if (result.skipped) return result.message
+            parts += result.message
         }
         if (accountStore.phoneCalendarImportEnabled()) {
             val count = importPhoneCalendarEvents()

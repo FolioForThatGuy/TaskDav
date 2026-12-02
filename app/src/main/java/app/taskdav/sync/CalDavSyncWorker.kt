@@ -11,6 +11,7 @@ import androidx.work.PeriodicWorkRequestBuilder
 import androidx.work.WorkManager
 import androidx.work.WorkerParameters
 import app.taskdav.TaskDavApp
+import app.taskdav.caldav.SyncMode
 import java.util.concurrent.TimeUnit
 
 class CalDavSyncWorker(
@@ -23,7 +24,7 @@ class CalDavSyncWorker(
             if (!app.repository.isCalDavMode() || !app.repository.accountConfigured()) {
                 return Result.success()
             }
-            app.repository.syncNow()
+            app.repository.syncNow(SyncMode.INCREMENTAL)
             app.notifyWidgetsChanged()
             Result.success()
         } catch (e: Exception) {

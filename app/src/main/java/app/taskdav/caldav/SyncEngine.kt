@@ -5,6 +5,7 @@ import app.taskdav.data.AccountStore
 import app.taskdav.data.CollectionEntity
 import app.taskdav.data.EventEntity
 import app.taskdav.data.NoteEntity
+import app.taskdav.data.SyncMetaEntity
 import app.taskdav.data.TaskDavDatabase
 import app.taskdav.data.TaskEntity
 import kotlinx.coroutines.Dispatchers
@@ -17,8 +18,11 @@ enum class SyncMode {
     /** Upload dirty items only — used after local create/edit so we don't re-pull the whole server. */
     PUSH_ONLY,
 
-    /** Push dirty items, then pull collections from Radicale (manual refresh / background sync). */
+    /** Push dirty items, then pull every collection from Radicale (manual refresh). */
     FULL,
+
+    /** Push dirty items, then pull only collections whose server tag changed (background sync). */
+    INCREMENTAL,
 }
 
 data class SyncResult(
@@ -26,6 +30,8 @@ data class SyncResult(
     val eventsPulled: Int = 0,
     val notesPulled: Int = 0,
     val message: String,
+    /** True when a background sync was dropped because another sync was already running. */
+    val skipped: Boolean = false,
 )
 
 class SyncEngine(
@@ -86,18 +92,33 @@ class SyncEngine(
         result
     }
 
-    /** One sync at a time: periodic, poll, manual and edit-triggered syncs queue up instead of overlapping. */
-    suspend fun syncAll(mode: SyncMode = SyncMode.FULL): SyncResult = withContext(Dispatchers.IO) {
-        syncLock.withLock {
-            val creds = accountStore.load()
-                ?: return@withContext SyncResult(message = "Account not configured")
-            try {
-                syncAllInternal(creds, mode)
-            } catch (e: Exception) {
-                val msg = "Offline or sync deferred: ${e.message ?: e.javaClass.simpleName}. Local changes kept."
-                accountStore.setLastSync(System.currentTimeMillis(), msg)
-                SyncResult(message = msg)
+    /**
+     * background (INCREMENTAL) sync that finds another one running is
+     * dropped, running one covers it. push-only and full syncs queue behind it.
+     */
+    suspend fun syncAll(mode: SyncMode = SyncMode.FULL): SyncResult {
+        if (mode == SyncMode.INCREMENTAL) {
+            if (!syncLock.tryLock()) {
+                return SyncResult(message = "Sync already running", skipped = true)
             }
+            try {
+                return runSync(mode)
+            } finally {
+                syncLock.unlock()
+            }
+        }
+        return syncLock.withLock { runSync(mode) }
+    }
+
+    private suspend fun runSync(mode: SyncMode): SyncResult = withContext(Dispatchers.IO) {
+        val creds = accountStore.load()
+            ?: return@withContext SyncResult(message = "Account not configured")
+        try {
+            syncAllInternal(creds, mode)
+        } catch (e: Exception) {
+            val msg = "Offline or sync deferred: ${e.message ?: e.javaClass.simpleName}. Local changes kept."
+            accountStore.setLastSync(System.currentTimeMillis(), msg)
+            SyncResult(message = msg)
         }
     }
 
@@ -121,44 +142,74 @@ class SyncEngine(
         var eventsPulled = 0
         var notesPulled = 0
 
-        if (mode == SyncMode.FULL) {
+        if (mode != SyncMode.PUSH_ONLY) {
+            // FULL pulls everything; INCREMENTAL the collections whose server tag changed
+            val now = System.currentTimeMillis()
+            val lastFullPull = db.syncMeta().get(KEY_LAST_FULL_PULL)?.toLongOrNull() ?: 0L
+            // Safety net in case a server's tags are unreliable: pull everything at least daily
+            val pullAll = mode == SyncMode.FULL || now - lastFullPull > FULL_PULL_MAX_AGE_MS
             try {
                 refreshCollections()
             } catch (e: Exception) {
                 pushErrors += "Collection refresh: ${e.message ?: e.javaClass.simpleName}"
             }
 
-            for (collection in db.collections().getEnabledTodoCollections()) {
+            val serverTags = HashMap<Long, String?>()
+            val due = HashSet<Long>()
+            for (collection in db.collections().getEnabled()) {
                 if (collection.isLocalOnly()) continue
+                val tag = serverTag(collection)
+                serverTags[collection.id] = tag
+                // No tag from the server, or none recorded yet: always pull
+                if (pullAll || tag == null || tag != pulledTag(collection.id)) due += collection.id
+            }
+            val failed = HashSet<Long>()
+
+            for (collection in db.collections().getEnabledTodoCollections()) {
+                if (collection.id !in due) continue
                 try {
                     tasksPulled += pullTodos(client, collection, pushedTaskUids)
                 } catch (e: Exception) {
+                    failed += collection.id
                     pushErrors += "Pull tasks ${collection.displayName}: ${e.message ?: e.javaClass.simpleName}"
                 }
             }
             for (collection in db.collections().getEnabled()) {
+                if (collection.id !in due) continue
                 // Task lists often host linked VEVENTs too (Radicale); don't require supportsVevent
-                if (collection.isLocalOnly()) continue
                 if (!collection.supportsVevent && !collection.supportsVtodo) continue
                 try {
                     eventsPulled += pullEvents(client, collection, pushedEventUids)
                 } catch (e: Exception) {
+                    failed += collection.id
                     pushErrors += "Pull events ${collection.displayName}: ${e.message ?: e.javaClass.simpleName}"
                 }
             }
             for (collection in db.collections().getEnabledJournalCollections()) {
-                if (collection.isLocalOnly()) continue
+                if (collection.id !in due) continue
                 try {
                     notesPulled += pullNotes(client, collection, pushedNoteUids)
                 } catch (e: Exception) {
+                    failed += collection.id
                     pushErrors += "Pull notes ${collection.displayName}: ${e.message ?: e.javaClass.simpleName}"
                 }
             }
 
-            try {
-                eventsPulled += refreshLinkedEvents(client)
-            } catch (e: Exception) {
-                pushErrors += "Refresh linked events: ${e.message ?: e.javaClass.simpleName}"
+            // A collection with a failed pull keeps its old tag, so the next sync retries it
+            for (id in due) {
+                if (id in failed) continue
+                serverTags[id]?.let { setPulledTag(id, it) }
+            }
+            // Stamped even if a pull failed, so one bad collection can't force full pulls every sync
+            if (pullAll) db.syncMeta().put(SyncMetaEntity(KEY_LAST_FULL_PULL, now.toString()))
+
+            // Linked events live in the collections just pulled; nothing to refresh if none changed
+            if (pullAll || due.isNotEmpty()) {
+                try {
+                    eventsPulled += refreshLinkedEvents(client)
+                } catch (e: Exception) {
+                    pushErrors += "Refresh linked events: ${e.message ?: e.javaClass.simpleName}"
+                }
             }
         }
 
@@ -170,7 +221,7 @@ class SyncEngine(
         val parts = mutableListOf(
             "Pushed ${pushedTaskUids.size} tasks / ${pushedEventUids.size} events / ${pushedNoteUids.size} notes",
         )
-        if (mode == SyncMode.FULL) {
+        if (mode != SyncMode.PUSH_ONLY) {
             parts += "pulled $tasksPulled / $eventsPulled / $notesPulled"
         }
         if (pending > 0) parts += "$pending still waiting to upload"
@@ -185,6 +236,30 @@ class SyncEngine(
             notesPulled = notesPulled,
             message = msg,
         )
+    }
+
+    /** CTag if the server provides one, else the sync-token; null when it provides neither. */
+    private fun serverTag(collection: CollectionEntity): String? =
+        collection.ctag?.takeIf { it.isNotBlank() }?.let { "c:$it" }
+            ?: collection.syncToken?.takeIf { it.isNotBlank() }?.let { "s:$it" }
+
+    private fun pulledTagKey(collectionId: Long) = "pulled_tag:$collectionId"
+
+    private suspend fun pulledTag(collectionId: Long): String? =
+        db.syncMeta().get(pulledTagKey(collectionId))?.takeIf { it.isNotBlank() }
+
+    private suspend fun setPulledTag(collectionId: Long, tag: String) {
+        db.syncMeta().put(SyncMetaEntity(pulledTagKey(collectionId), tag))
+    }
+
+    /** Forget what was pulled, so the next sync pulls this collection again (e.g. when re-enabled). */
+    suspend fun clearPulledTag(collectionId: Long) {
+        db.syncMeta().put(SyncMetaEntity(pulledTagKey(collectionId), ""))
+    }
+
+    private companion object {
+        const val KEY_LAST_FULL_PULL = "last_full_pull"
+        const val FULL_PULL_MAX_AGE_MS = 24L * 60 * 60 * 1000
     }
 
     /**
@@ -423,13 +498,16 @@ class SyncEngine(
         val local = findLocalLinkedEvent(task)
         val creds = accountStore.load() ?: return@withContext local
         val client = httpFactory.create(creds)
-        // Prefer server copy when there are no pending local edits
-        if (local != null && !local.dirty) {
-            refreshEventFromServer(client, task, local)?.let { return@withContext it }
-            return@withContext local
-        }
         if (local != null && local.dirty) return@withContext local
-        fetchLinkedEventFromServer(client, task) ?: local
+        // Same lock as syncs, so opening a task never overlaps a sync's requests or event writes
+        syncLock.withLock {
+            // Prefer server copy when there are no pending local edits
+            if (local != null) {
+                refreshEventFromServer(client, task, local)?.let { return@withContext it }
+                return@withContext local
+            }
+            fetchLinkedEventFromServer(client, task) ?: local
+        }
     }
 
     private suspend fun findLocalLinkedEvent(task: TaskEntity): EventEntity? {
